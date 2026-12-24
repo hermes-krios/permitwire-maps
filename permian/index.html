@@ -168,17 +168,19 @@
       p.latitude >= 25 && p.latitude <= 37 && p.longitude >= -107 && p.longitude <= -92;
   }
   function recordView(p) {
-    return {permit:p.state==='nm' ? 'API ' + (p.api || '—') : 'Permit ' + (p.permit_number || p.api || '—') + ' · Seq ' + (p.seq ?? '—'),
+    const v = {permit:p.state==='nm' ? 'API ' + (p.api || '—') : 'Permit ' + (p.permit_number || p.api || '—') + ' · Seq ' + (p.seq ?? '—'),
       operator:p.operator || 'Unknown operator',
       well:(p.well_name || 'Unnamed well') + (p.well_number ? ' · Well ' + p.well_number : ''),
       approved:p.approved || '—',lookup:p.state==='nm' ? 'https://wwwapps.emnrd.nm.gov/ocd/ocdpermitting/Data/WellSearch.aspx' : LOOKUP};
+    if (p.source === 'rrc_w1_fallback') v.permit = 'RRC W-1 fallback · Status #' + p.status_number + ' · API ' + p.well_api8;
+    return v;
   }
   function pageRecords(records,options) {
     const o = options || {};
     const query = String(o.query || '').trim().toLowerCase();
     const filtered = records.filter(function(p) {
       if (o.filter === 'missing' && hasSurface(p)) return false;
-      return !query || [p.operator,p.permit_number,p.api,p.seq,p.well_name,p.well_number,p.approved,p.county,p.location_issue]
+      return !query || [p.operator,p.permit_number,p.api,p.seq,p.well_name,p.well_number,p.approved,p.county,p.location_issue,p.status_number,p.well_api8,recordView(p).permit]
         .map(function(v) { return String(v ?? ''); }).join(' ').toLowerCase().includes(query);
     });
     const size = Math.max(25,Math.min(50,Math.floor(Number(o.pageSize)) || 25));
@@ -359,7 +361,8 @@ async function loadPermian(day, root, basin, stateLine) {
     }
     all[d]={days:d,start:t.start,end:day,counties,unassigned:t.unassigned,
       txPoints:v.tx.points.map(p=>({...p,state:'tx'})), nmPoints:v.nm.points.map(nmRecord),
-      txOnly:v.tx.countyOnly.reduce((sum,c)=>sum+c.n,0), nmUnlocated:n.unlocated};
+      txOnly:v.tx.countyOnly.reduce((sum,c)=>sum+c.n,0), nmUnlocated:n.unlocated,
+      txFallback:Object.values(counties).reduce((sum,b)=>sum+b.records.filter(p=>p.source==='rrc_w1_fallback').length,0)};
   }
   return {all, counties:{type:'FeatureCollection',features}, cities:[...tx.cities,...nm.cities], basin,stateLine};
 }
@@ -614,6 +617,7 @@ function updateBanner() {
   const prefix=text('strong','Permian · TX RRC + NM OCD');
   const counts=[];
   if (state!=='nm') counts.push('TX reported surface '+w.txPoints.length.toLocaleString(),w.txOnly.toLocaleString()+' TX county-only');
+  if (state!=='nm' && w.txFallback) counts.push(w.txFallback+' TX RRC W-1 fallback (county only; not full bulk coverage)');
   if (state!=='tx') counts.push('NM reported surface '+w.nmPoints.length.toLocaleString(),w.nmUnlocated.toLocaleString()+' NM unlocated statewide');
   el('banner').replaceChildren(prefix,` — ${activeKey}-day permits · ${w.start} → ${w.end} · ${counts.join(' · ')}`);
   el('gap').hidden=state==='tx' || w.start>'2026-10-31' || w.end<'2026-09-22';
