@@ -114,7 +114,7 @@
     <select id="county-select"><option value="">Choose a county…</option></select>
     <button id="panel-toggle" type="button" aria-controls="county-panel" aria-expanded="false">Open details</button>
     <button id="unassigned-control" type="button" hidden>Unassigned geography</button>
-    <span class="coverage-note">County shading: TX all records · NM reported surface only. Whole counties; not additive to dots.</span>
+    <span class="coverage-note">County shading: basin pins plus TX county-only records. Do not add dots to totals.</span>
   </div>
 </header>
 <main id="map" aria-label="Combined Permian permit approvals and reported surface locations"></main>
@@ -136,7 +136,7 @@
   <ol id="record-list" aria-label="Permit records"></ol>
 </aside>
 <details id="legends" open><summary>Map legends</summary>
-  <section id="county-legend" aria-label="County all-record count legend"><strong>County counts: TX all · NM reported surface</strong><div class="scale"></div><div>0 = outline only. Whole-county counts may include records outside the basin.</div></section>
+  <section id="county-legend" aria-label="County all-record count legend"><strong>County counts: TX basin + county-only · NM basin</strong><div class="scale"></div><div>0 = outline only. Unlocated records may fall outside the basin.</div></section>
   <section id="surface-legend" aria-label="Reported surface dot legend"><strong>Reported surface dots · located only</strong><div><span class="dot horizontal"></span>TX horizontal / NM federal or Indian <span class="dot vertical"></span>TX other / NM state or private</div></section>
   <section id="hex-legend" aria-label="Located-only hex count legend" hidden><strong>Located-only hex counts</strong><div class="scale"></div><div>Counts per zoom-dependent cell, not county totals.</div></section>
   <p>County and location layers overlap; counts are not additive. Source: TX RRC and NM OCD C-101 (no separate BLM APDs). Basin: EIA.</p>
@@ -320,17 +320,47 @@ const PermitWireBasin = (() => {
     const select = w => w.points.filter(p => inside([p.longitude,p.latitude],geo.extent));
     return {start:txW.start, tx:{points:select(txW), countyOnly:geo.tx.map(f => ({name:f.properties.NAME,n:txW.counties[f.properties.COUNTY]?.county_only || 0})).filter(c => c.n).sort((a,b) => b.n-a.n || a.name.localeCompare(b.name)), unassignedStatewide:txW.unassigned.county_only}, nm:{points:select(nmW),unlocatedStatewide:nmW.unlocated}};
   }
-  return {days, canonicalDate, parse, prepare, extract};
+  // Clip each dated file to one calendar window. Never mutate cached state maps.
+  function align(doc,state,end) {
+    const data={};
+    for(const d of days){
+      const w=doc.data[d];
+      check(canonicalDate(end)&&end>=w.end,'Invalid regional end');
+      const start=new Date(Date.parse(end)-(d-1)*86400000).toISOString().slice(0,10);
+      const points=w.points.filter(p=>p.approved>=start);
+      const next=data[d]={...w,start,points,plotted:points.length};
+      if(state==='tx'){
+        const trim=b=>{
+          check(b.records.length===b.total && b.records.every(p=>canonicalDate(p.approved)&&p.approved>=w.start&&p.approved<=w.end),'Invalid county dates');
+          const records=b.records.filter(p=>p.approved>=start),located=records.filter(p=>p.latitude!=null).length;
+          return {...b,records,total:records.length,located,county_only:records.length-located};
+        };
+        next.counties=Object.fromEntries(Object.entries(w.counties).map(([k,b])=>[k,trim(b)]));
+        next.unassigned=trim(w.unassigned);
+        next.unlocated=[...Object.values(next.counties),next.unassigned].reduce((a,b)=>a+b.county_only,0);
+      }else if(w.unlocated && start!==w.start){
+        // No dates for unlocated NM rows in these artifacts: never infer a count.
+        next.unlocated=null;
+      }
+      next.n=next.unlocated===null?null:next.plotted+next.unlocated;
+    }
+    return {...doc,data};
+  }
+  return {days, canonicalDate, parse, prepare, extract, align};
 })();
 if (typeof module !== 'undefined') module.exports = PermitWireBasin;
 async function loadPermian(day, root, basin, stateLine) {
   const P = PermitWireBasin;
   if (!P.canonicalDate(day)) throw new Error('Invalid cutoff');
+  const q=new URLSearchParams(location.search);
+  const dates={tx:q.get('tx')??day,nm:q.get('nm')??day};
+  if(q.has('tx')!==q.has('nm') || !Object.values(dates).every(P.canonicalDate) || Object.values(dates).sort()[1]!==day)throw Error('Invalid pair');
   async function get(state, name) {
+    const day=dates[state];
     const res = await fetch(`${root}/${state}/${name}_${day}_heat.html`, {redirect:'error', signal:AbortSignal.timeout(14000)});
     if (!res.ok) throw new Error(`Missing ${state.toUpperCase()} dated snapshot`);
     const raw = await res.text();
-    return {...P.parse(raw,state,day), cities:JSON.parse(raw.match(/^const CITIES = (.+);\s*$/m)[1])};
+    return {...P.align(P.parse(raw,state,day),state,Object.values(dates).sort()[1]), cities:JSON.parse(raw.match(/^const CITIES = (.+);\s*$/m)[1])};
   }
   const [tx,nm] = await Promise.all([get('tx','RRC_Approved_Permits'),get('nm','NM_Approved_Permits')]);
   const g = P.prepare(tx,nm,basin);
@@ -353,20 +383,22 @@ async function loadPermian(day, root, basin, stateLine) {
       const id = code(f);
       if (f.properties.STATE==='tx') {
         const b=t.counties[id];
-        if (b) counties[id] = {...b,name:name(f),records:b.records.map(p=>({...p,state:'tx'}))};
+        if (b) {
+          const records=[...v.tx.points.filter(p=>p.county===f.properties.NAME),...b.records.filter(p=>p.latitude==null)];
+          counties[id]={...b,name:name(f),total:records.length,located:records.length-b.county_only,records:records.map(p=>({...p,state:'tx'}))};
+        }
       } else {
-        const records=n.points.filter(p=>nmCodes.get((p.county || '').toLowerCase().trim())===id).map(nmRecord);
+        const records=v.nm.points.filter(p=>nmCodes.get((p.county || '').toLowerCase().trim())===id).map(nmRecord);
         counties[id]={code:id,name:name(f),total:records.length,located:records.length,county_only:0,records};
       }
     }
-    all[d]={days:d,start:t.start,end:day,counties,unassigned:t.unassigned,
+    all[d]={days:d,start:t.start,end:day,dates,counties,unassigned:t.unassigned,
       txPoints:v.tx.points.map(p=>({...p,state:'tx'})), nmPoints:v.nm.points.map(nmRecord),
       txOnly:v.tx.countyOnly.reduce((sum,c)=>sum+c.n,0), nmUnlocated:n.unlocated,
       txFallback:Object.values(counties).reduce((sum,b)=>sum+b.records.filter(p=>p.source==='rrc_w1_fallback').length,0)};
   }
   return {all, counties:{type:'FeatureCollection',features}, cities:[...tx.cities,...nm.cities], basin,stateLine};
 }
-
 
 window.__pwReady = false;
 window.__pwError = null;
@@ -377,7 +409,7 @@ function fail(err) {
   window.__pwError = String(err && err.message || err);
   console.error(err);
   const banner = document.getElementById('banner');
-  if (banner) banner.textContent = 'Matching Permian snapshots could not be verified. No combined activity is shown.';
+  if (banner) banner.textContent = 'Permian source files could not be verified. No combined activity is shown.';
   for (const id of ['map','toolbar','legends','county-panel','gap']) document.getElementById(id).hidden=true;
 }
 try {
@@ -574,7 +606,7 @@ function renderPanel() {
     bucket.located + ' located · ' + bucket.county_only + (selectedCounty === 'unassigned' ? ' missing surface location' : ' county-only') : 'Choose a county to view its records.';
   el('geography-note').textContent = selectedCounty === 'unassigned' ?
     'Unassigned geography: unknown, unsupported or offshore county. Located records remain in the surface layers, never forced into a county polygon.' :
-    'Whole county, including areas outside the basin. ' + (bucket.name.endsWith('New Mexico') ? 'Reported surface records only; NM unlocated records cannot be assigned here.' : 'County-only rows have no precise location and are never pinned.');
+    'Basin surface locations plus county-only records. ' + (bucket.name.endsWith('New Mexico') ? 'Reported surface records only; NM unlocated records cannot be assigned here.' : 'County-only rows have no precise location and are never pinned.');
   const page = H.pageRecords(selectedCounty ? bucket.records : [],{
     page:currentPage,pageSize:25,query:el('record-search').value,filter:el('record-filter').value});
   currentPage = page.page;
@@ -618,8 +650,8 @@ function updateBanner() {
   const counts=[];
   if (state!=='nm') counts.push('TX reported surface '+w.txPoints.length.toLocaleString(),w.txOnly.toLocaleString()+' TX county-only');
   if (state!=='nm' && w.txFallback) counts.push(w.txFallback+' TX RRC W-1 fallback (county only; not full bulk coverage)');
-  if (state!=='tx') counts.push('NM reported surface '+w.nmPoints.length.toLocaleString(),w.nmUnlocated.toLocaleString()+' NM unlocated statewide');
-  el('banner').replaceChildren(prefix,` — ${activeKey}-day permits · ${w.start} → ${w.end} · ${counts.join(' · ')}`);
+  if (state!=='tx') counts.push('NM reported surface '+w.nmPoints.length.toLocaleString(),w.nmUnlocated===null?'NM unlocated count unavailable':w.nmUnlocated.toLocaleString()+' NM unlocated statewide');
+  el('banner').replaceChildren(prefix,` — ${activeKey}-day permits · ${w.start} → ${w.end} · TX through ${w.dates.tx} · NM through ${w.dates.nm} · ${counts.join(' · ')}`);
   el('gap').hidden=state==='tx' || w.start>'2026-10-31' || w.end<'2026-09-22';
 }
 function syncLegends() {
@@ -630,7 +662,7 @@ function syncLegends() {
 function guarded(fn) { return function() { try { return fn.apply(this,arguments); } catch(err) { fail(err); } }; }
 const dummy30 = L.layerGroup().addTo(map), dummy90 = L.layerGroup(), dummy180 = L.layerGroup();
 L.control.layers({'30-day':dummy30,'90-day':dummy90,'180-day':dummy180},
-  {'County totals (TX all · NM located)':countyLayer,'Reported surface dots':wellLayer,'Located-only hex counts':hexLayer,'Street labels':streets},
+  {'County totals (TX basin + county-only · NM basin)':countyLayer,'Reported surface dots':wellLayer,'Located-only hex counts':hexLayer,'Street labels':streets},
   {collapsed:false}).addTo(map);
 const FitCtl = L.Control.extend({options:{position:'topleft'},onAdd:function() {
   const div = L.DomUtil.create('div','leaflet-bar fit-ctl');
